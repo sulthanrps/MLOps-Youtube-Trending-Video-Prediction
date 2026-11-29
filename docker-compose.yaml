@@ -31,6 +31,7 @@ services:
       --backend-store-uri postgresql://${POSTGRES_USER:-mlflow}:${POSTGRES_PASSWORD}@mlflow-db:5432/${POSTGRES_DB:-mlflow}
       --serve-artifacts
       --artifacts-destination /mlartifacts
+      --workers 1
     volumes:
       - mlflow-artifacts:/mlartifacts
     ports:
@@ -90,13 +91,15 @@ services:
       retries: 5
       start_period: 30s
 
+  # --- LK-10: model serving bawaan MLflow + horizontal scaling ---
   model-serving:
-    image: youtube-trending-mlflow-serve:latest
-    pull_policy: never
+    # Basis: image `mlflow models build-docker ... -n youtube-trending-mlflow-serve` (LK-10),
+    # ditambah endpoint /metrics untuk Prometheus (LK-11, docker/model-serving/)
+    build: ./docker/model-serving
+    image: youtube-trending-mlflow-serve:metrics
+    # Tanpa container_name dan tanpa port host tetap: keduanya harus unik, sehingga bentrok jika ada >1 replika
     expose:
       - "8080"
-    entrypoint: ["mlflow", "models", "serve"]
-    command: ["-m", "/opt/ml/model", "-h", "0.0.0.0", "-p", "8080", "--env-manager", "local", "--workers", "1"]
     networks:
       - mlops-net
     restart: unless-stopped
@@ -104,7 +107,7 @@ services:
       replicas: 3
       resources:
         limits:
-          memory: 768M
+          memory: 512M
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/ping')"]
       interval: 10s
@@ -126,10 +129,62 @@ services:
       model-serving:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-O-", "http://127.0.0.1/lb-health"]
+      test: ["CMD", "wget", "-qO-", "http://localhost/lb-health"]
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # --- LK-11: monitoring ---
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - mlops-net
+    depends_on:
+      model-serving:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Akses tanpa login (khusus lingkungan pengembangan): menghindari error "origin not allowed"
+      # saat Grafana dibuka lewat URL port-forwarding Codespaces
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/model-monitoring.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - mlops-net
+    depends_on:
+      prometheus:
+        condition: service_healthy
 
 networks:
   mlops-net:
@@ -141,3 +196,7 @@ volumes:
     name: mlflow-db-data
   mlflow-artifacts:
     name: mlflow-artifacts
+  prometheus-data:
+    name: prometheus-data
+  grafana-data:
+    name: grafana-data

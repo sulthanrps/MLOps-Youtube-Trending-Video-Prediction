@@ -1,0 +1,27 @@
+# Konfigurasi Prometheus (LK-11)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    project: youtube-trending-24h
+
+rule_files:
+  - /etc/prometheus/alert_rules.yml
+
+scrape_configs:
+  # Replika model-serving (MLflow scoring server + /metrics).
+  # dns_sd_configs me-resolve nama layanan lewat DNS internal Docker, sehingga SEMUA
+  # replika ditemukan otomatis, termasuk saat jumlahnya diubah dengan --scale.
+  - job_name: model-serving
+    metrics_path: /metrics
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    dns_sd_configs:
+      - names: ["model-serving"]
+        type: A
+        port: 8080
+        refresh_interval: 10s
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

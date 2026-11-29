@@ -84,6 +84,8 @@ Satu perintah menjalankan empat layanan dalam jaringan `mlops-net`: database met
 | `api-service` | `Dockerfile` (root) | `8000` | REST API, memuat `models:/youtube-trending-24h-classifier@champion` dari `http://mlflow-server:5000` |
 | `model-serving` ×3 | `youtube-trending-mlflow-serve` (`mlflow models build-docker`) | – (internal) | MLflow Models scoring server, 3 replika |
 | `model-lb` | `nginx:1.27-alpine` | `8090` | Load balancer round-robin ke replika `model-serving` |
+| `prometheus` | `prom/prometheus:v2.55.1` | `9090` | Scraping `/metrics` dari semua replika + alert rules |
+| `grafana` | `grafana/grafana:11.3.0` | `3000` | Dashboard monitoring operasional dan drift |
 
 Urutan start dijaga dengan `depends_on` + healthcheck:
 `mlflow-db` (healthy) → `mlflow-server` (healthy) → `model-seeder` (selesai) → `api-service`.
@@ -134,6 +136,63 @@ python scripts/test_api.py                          # prediksi API identik denga
 docker compose down        # kontainer dan jaringan dihapus, volume (data registry) tetap ada
 docker compose down -v     # hapus juga volume: registry dan artefak ikut terhapus
 ```
+
+---
+
+## 📈 Monitoring dengan Prometheus dan Grafana
+
+Setiap replika `model-serving` menyediakan endpoint `/metrics`. Prometheus mengambil metrik dari semua replika setiap 5 detik, dan Grafana menampilkannya di dashboard **YouTube Trending 24h - Model Monitoring**.
+
+```
+model-serving ×3 (/metrics) <--scrape 5s-- prometheus (:9090, alert rules) <-- grafana (:3000)
+```
+
+| Layanan | URL | Keterangan |
+|---|---|---|
+| Grafana | http://localhost:3000 | Dashboard otomatis ter-provision (folder **MLOps**); akses tanpa login di lingkungan pengembangan |
+| Prometheus | http://localhost:9090 | **Status → Targets** untuk status scraping, **Alerts** untuk alert aktif |
+| Metrik mentah | `docker compose exec model-lb wget -qO- http://model-serving:8080/metrics` | Dijawab salah satu replika |
+
+Di Codespaces, buka port 3000 dan 9090 lewat tab **Ports**.
+
+### Metrik yang diekspos model-serving
+
+| Metrik | Tipe | Kegunaan |
+|---|---|---|
+| `model_requests_total{endpoint,status}` | Counter | Throughput dan error rate |
+| `model_request_latency_seconds{endpoint}` | Histogram | Latensi p50/p95/p99 (target LK-01 ≤ 500 ms) |
+| `model_prediction_probability` | Histogram | Distribusi skor probabilitas "bertahan" |
+| `model_predictions_total{predicted_class}` | Counter | Proporsi prediksi per kelas (baseline 32,6%) |
+| `model_input_feature{feature}` | Summary | Rata-rata fitur input untuk deteksi data drift |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes` | bawaan | CPU dan RAM per replika |
+
+Instrumentasi dipasang tanpa mengubah kode MLflow: `docker/model-serving/Dockerfile` memperluas image `mlflow models build-docker` dan memuat `serving_metrics.py` lewat `sitecustomize.py`.
+
+### Menjalankan
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+### Membangkitkan trafik
+
+```bash
+python scripts/traffic_generator.py --mode normal --duration 600 --rps 15   # trafik normal
+python scripts/traffic_generator.py --mode drift  --duration 300 --rps 15   # simulasi data drift
+```
+
+### Alert proaktif (`monitoring/prometheus/alert_rules.yml`)
+
+| Alert | Kondisi |
+|---|---|
+| `ModelReplicaDown` | Replika aktif < 3 selama 1 menit |
+| `HighInferenceLatency` | Latensi p95 > 500 ms selama 2 menit |
+| `HighErrorRate` | > 5% request prediksi gagal selama 2 menit |
+| `PredictionDistributionShift` | Proporsi prediksi "bertahan" menyimpang > 15 poin dari 32,6% |
+| `InputFeatureDrift` | Rata-rata fitur input berubah > 30% dibanding 30 menit sebelumnya |
+
+Prometheus menemukan replika lewat DNS internal Docker (`dns_sd_configs`), sehingga replika baru hasil `--scale` otomatis ikut dipantau tanpa mengubah konfigurasi.
 
 ---
 
@@ -303,6 +362,10 @@ docker stop yt-api && docker rm yt-api
 ├── config/
 ├── docker/mlflow/Dockerfile    # image MLflow server (backend PostgreSQL)
 ├── docker/nginx/nginx.conf     # load balancer replika model-serving
+├── docker/model-serving/       # image serving + endpoint /metrics (Dockerfile, serving_metrics.py, sitecustomize.py)
+├── monitoring/
+│   ├── prometheus/             # prometheus.yml, alert_rules.yml
+│   └── grafana/                # provisioning datasource + dashboard model-monitoring.json
 ├── data/
 │   ├── raw.dvc                 # pointer DVC data mentah
 │   └── processed.dvc           # pointer DVC data hasil feature engineering
@@ -314,6 +377,7 @@ docker stop yt-api && docker rm yt-api
 │   ├── seed_registry.py        # isi registry lokal dengan model Production (Docker Compose)
 │   ├── make_serving_payload.py # buat body request format MLflow /invocations
 │   ├── load_test.py            # uji beban ke replika model-serving
+│   ├── traffic_generator.py    # trafik realistis + simulasi drift untuk dashboard
 │   └── test_api.py             # uji /predict dan bandingkan dengan model lokal
 ├── src/
 │   ├── data/ingestion.py       # ambil Top 50 Trending dari YouTube Data API

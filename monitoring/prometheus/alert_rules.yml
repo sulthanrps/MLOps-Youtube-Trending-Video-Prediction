@@ -1,0 +1,69 @@
+groups:
+  - name: model-serving-operational
+    rules:
+      - alert: ModelReplicaDown
+        expr: count(up{job="model-serving"} == 1) < 3 or absent(up{job="model-serving"} == 1)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Replika model-serving yang aktif kurang dari 3"
+          description: "Hanya {{ $value }} replika yang berhasil di-scrape."
+
+      - alert: HighInferenceLatency
+        # Target latensi LK-01: <= 500 ms
+        expr: histogram_quantile(0.95, sum by (le) (rate(model_request_latency_seconds_bucket{endpoint="/invocations"}[2m]))) > 0.5
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Latensi inferensi p95 melebihi 500 ms (target LK-01)"
+          description: "p95 saat ini {{ $value | humanizeDuration }}."
+
+      - alert: HighErrorRate
+        expr: |
+          (sum(rate(model_requests_total{endpoint="/invocations", status!~"2.."}[2m])) or vector(0))
+            / clamp_min(sum(rate(model_requests_total{endpoint="/invocations"}[2m])), 1e-9) > 0.05
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Lebih dari 5% request prediksi gagal"
+
+  - name: model-drift
+    rules:
+      - alert: PredictionDistributionShift
+        expr: |
+          abs(
+            sum(rate(model_predictions_total{predicted_class="1"}[5m]))
+              / clamp_min(sum(rate(model_predictions_total[5m])), 1e-9)
+            - 0.326
+          ) > 0.15
+          # hanya dievaluasi saat ada trafik; tanpa trafik proporsinya 0 dan memicu alarm palsu
+          and on() sum(rate(model_predictions_total[5m])) > 1
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Proporsi prediksi 'bertahan' menyimpang dari baseline 32,6%"
+          description: "Proporsi saat ini {{ $value | humanizePercentage }} di atas/bawah baseline."
+
+      - alert: InputFeatureDrift
+        # Rata-rata fitur 5 menit terakhir dibandingkan rata-rata 30 menit sebelumnya.
+        expr: |
+          (
+          (
+            (sum by (feature) (rate(model_input_feature_sum[5m])) / sum by (feature) (rate(model_input_feature_count[5m])))
+            /
+            (sum by (feature) (rate(model_input_feature_sum[30m] offset 5m)) / sum by (feature) (rate(model_input_feature_count[30m] offset 5m)))
+          ) > 1.3
+          or
+          (
+            (sum by (feature) (rate(model_input_feature_sum[5m])) / sum by (feature) (rate(model_input_feature_count[5m])))
+            /
+            (sum by (feature) (rate(model_input_feature_sum[30m] offset 5m)) / sum by (feature) (rate(model_input_feature_count[30m] offset 5m)))
+          ) < 0.7
+          )
+          # minimal 1 observasi/detik di jendela 5 menit agar rata-rata tidak dihitung dari sampel yang terlalu sedikit
+          and on(feature) sum by (feature) (rate(model_input_feature_count[5m])) > 1
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Distribusi fitur {{ $labels.feature }} bergeser lebih dari 30%"
+          description: "Rasio rata-rata terhadap 30 menit sebelumnya: {{ $value | printf \"%.2f\" }}."
